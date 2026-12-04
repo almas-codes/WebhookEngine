@@ -2,7 +2,6 @@ using WebhookEngine.Core;
 using WebhookEngine.Infrastructure;
 using WebhookEngine.Api.Features.RegisterEndpoint;
 using WebhookEngine.Api.Features.SendWebhook;
-using WebhookEngine.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);

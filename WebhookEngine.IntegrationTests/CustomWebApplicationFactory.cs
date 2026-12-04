@@ -26,8 +26,8 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
             var sp = services.BuildServiceProvider();
             using var scope = sp.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            // start clean; Program.cs creates the schema via Migrate()
             db.Database.EnsureDeleted();
-            db.Database.EnsureCreated();
         });
     }
 }

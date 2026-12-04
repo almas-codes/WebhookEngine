@@ -1,6 +1,25 @@
 @WebhookEngine.Api_HostAddress = http://localhost:5066
+@TenantId = 3fa85f64-5717-4562-b3fc-2c963f66afa6
 
-GET {{WebhookEngine.Api_HostAddress}}/weatherforecast/
-Accept: application/json
+POST {{WebhookEngine.Api_HostAddress}}/api/endpoints
+Content-Type: application/json
+
+{
+  "tenantId": "{{TenantId}}",
+  "url": "https://httpbin.org/post",
+  "subscribedEvents": ["invoice.*"]
+}
+
+###
+
+POST {{WebhookEngine.Api_HostAddress}}/api/webhooks/send
+Content-Type: application/json
+
+{
+  "tenantId": "{{TenantId}}",
+  "eventType": "invoice.created",
+  "payloadJson": "{\"amount\": 100}",
+  "idempotencyKey": "invoice-created-0001"
+}
 
 ###
