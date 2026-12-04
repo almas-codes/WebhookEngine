@@ -99,7 +99,9 @@ public class DeliveryWorker : BackgroundService
         }
 
         delivery.AttemptCount++;
-        var attempt = new DeliveryAttempt { DeliveryId = delivery.Id, AttemptNumber = delivery.AttemptCount };
+        // number attempts across replays too: AttemptCount restarts at 0 on replay, the attempt log must not
+        var previousAttempts = await dbContext.DeliveryAttempts.CountAsync(a => a.DeliveryId == delivery.Id, cancellationToken);
+        var attempt = new DeliveryAttempt { DeliveryId = delivery.Id, AttemptNumber = previousAttempts + 1 };
 
         try
         {

@@ -7,7 +7,7 @@ WebhookEngine is a .NET 10 webhook delivery service. A Minimal API accepts endpo
 - `net10.0` for all projects, C# with `Nullable` and `ImplicitUsings` enabled. No `Directory.Build.props`, no central package management, no `global.json`.
 - Solution file: `WebhookEngine.slnx` (XML solution format).
 - API: ASP.NET Core Minimal APIs, Swashbuckle 10.2.3 (Swagger UI in Development only).
-- Data: EF Core 10.0.12 + `Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.3; PostgreSQL 16 via `docker-compose.yml`.
+- Data: EF Core 10.0.15 (Relational comes in transitively, no explicit pin) + `Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.4; the `docker-compose.yml` file names PostgreSQL 16, and the verification runs used PostgreSQL 17.2 on localhost.
 - Worker: Generic Host `BackgroundService`. Its `"WebhookClient"` HttpClient only sets a 30 s timeout. `Microsoft.Extensions.Http.Resilience` was removed: its standard handler always retries (minimum 1), which would double-count attempts, so the delivery engine owns retries and breaking.
 - Core references Polly 8.8.0, but no Core code uses it. Backoff and jitter are hand-written in `Core/Delivery/RetryPolicy.cs`.
 - Tests: xUnit 2.9.3, FluentAssertions 8.11.0, `Microsoft.AspNetCore.Mvc.Testing`. `Testcontainers.PostgreSql` is referenced but not used.
@@ -33,7 +33,7 @@ Run from the repo root.
 - Run Worker: `dotnet run --project WebhookEngine.Worker` (unverified). Run it alongside the API.
 - Both hosts call `Database.Migrate()` on startup, so no separate migrate step is needed.
 - Test: `dotnet test WebhookEngine.slnx` (verified: 22 passing against local Postgres). Tests need Postgres on `localhost:5432`, and they drop and recreate the `test_webhook_engine` database.
-- Add migration: `dotnet ef migrations add <Name> --project WebhookEngine.Infrastructure --startup-project WebhookEngine.Api` (verified with `dotnet-ef` 10.0.12).
+- Add migration: `dotnet ef migrations add <Name> --project WebhookEngine.Infrastructure --startup-project WebhookEngine.Api` (verified with the `dotnet-ef` 10.0.12 tool, which warns that it is older than the 10.0.15 runtime; both work).
 - Format: `dotnet format WebhookEngine.slnx` (unverified; there is no repo style config).
 
 ## Architecture and flow
