@@ -17,25 +17,46 @@ public class WebhookClient : IWebhookClient
         await _repository.AddEndpointAsync(endpoint, cancellationToken);
     }
 
-    public async Task SendAsync(WebhookEventRecord webhookEvent, CancellationToken cancellationToken = default)
+    public async Task<SendResult> SendAsync(WebhookEventRecord webhookEvent, CancellationToken cancellationToken = default)
     {
-        // save the raw event payload first so we have a durable record
-        await _repository.AddEventAsync(webhookEvent, cancellationToken);
+        // the client-supplied idempotency key identifies the event; a repeat is acknowledged, not fanned out again
+        var existing = await _repository.FindEventByIdempotencyKeyAsync(webhookEvent.TenantId, webhookEvent.IdempotencyKey, cancellationToken);
+        if (existing != null) return new SendResult(existing.Id, Duplicate: true);
 
         // find all active endpoints that actually want to hear about this event
         var endpoints = await _repository.GetEndpointsForEventAsync(webhookEvent.TenantId, webhookEvent.Type, cancellationToken);
 
-        // queue up a delivery attempt for each matched endpoint
-        foreach (var endpoint in endpoints)
+        var deliveries = endpoints.Select(endpoint => new WebhookEngine.Domain.Delivery
         {
-            var delivery = new WebhookEngine.Domain.Delivery
-            {
-                EventId = webhookEvent.Id,
-                EndpointId = endpoint.Id,
-                Status = DeliveryStatus.Pending,
-                NextAttemptAt = DateTimeOffset.UtcNow
-            };
-            await _repository.AddDeliveryAsync(delivery, cancellationToken);
-        }
+            EventId = webhookEvent.Id,
+            EndpointId = endpoint.Id,
+            Status = DeliveryStatus.Pending,
+            NextAttemptAt = DateTimeOffset.UtcNow
+        }).ToList();
+
+        // event and deliveries commit together, so a crash never leaves an event without its fan-out
+        var accepted = await _repository.TryAddEventWithDeliveriesAsync(webhookEvent, deliveries, cancellationToken);
+        if (accepted) return new SendResult(webhookEvent.Id, Duplicate: false);
+
+        // lost a race with a concurrent request that used the same key
+        var winner = await _repository.FindEventByIdempotencyKeyAsync(webhookEvent.TenantId, webhookEvent.IdempotencyKey, cancellationToken)
+            ?? throw new InvalidOperationException("duplicate idempotency key reported but no event found.");
+        return new SendResult(winner.Id, Duplicate: true);
+    }
+
+    public async Task<ReplayResult> ReplayDeliveryAsync(Guid deliveryId, CancellationToken cancellationToken = default)
+    {
+        var delivery = await _repository.GetDeliveryAsync(deliveryId, cancellationToken);
+        if (delivery == null) return ReplayResult.NotFound;
+        if (delivery.Status != DeliveryStatus.DeadLettered) return ReplayResult.NotDeadLettered;
+
+        var now = DateTimeOffset.UtcNow;
+        delivery.Replay(now);
+
+        var entry = await _repository.GetOpenDeadLetterAsync(deliveryId, cancellationToken);
+        entry?.MarkReplayed(now);
+
+        await _repository.SaveChangesAsync(cancellationToken);
+        return ReplayResult.Replayed;
     }
 }

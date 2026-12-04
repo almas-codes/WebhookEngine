@@ -15,23 +15,21 @@ public static class RegisterEndpointFeature
     {
         app.MapPost("/api/endpoints", async (RegisterEndpointRequest request, IWebhookClient client, CancellationToken ct) =>
         {
-            // generate a fresh signing secret for this endpoint
-            var rawSecret = Guid.NewGuid().ToString("N");
-            // in real life, you'd pull this master key from a vault or config
-            var hashedSecret = HmacSigner.GenerateSignature(rawSecret, "MasterSecretKey123!"); 
+            // each endpoint gets its own Standard Webhooks secret; it is stored because signing needs the key
+            var secret = StandardWebhookSigner.GenerateSecret();
 
             var endpoint = new WebhookEngine.Domain.Endpoint
             {
                 TenantId = request.TenantId,
                 Url = request.Url,
-                SigningSecretHash = hashedSecret,
+                SigningSecret = secret,
                 SubscribedEventPatterns = request.SubscribedEvents
             };
 
             await client.RegisterEndpointAsync(endpoint, ct);
 
-            // only show the raw secret once, immediately upon creation
-            return Results.Ok(new { endpoint.Id, Secret = rawSecret });
+            // the secret is returned once, here; the receiver needs it to verify signatures
+            return Results.Ok(new { endpoint.Id, Secret = secret });
         })
         .WithTags("Endpoints");
     }

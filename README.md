@@ -1,65 +1,53 @@
-# WebhookEngine 🚀
+# WebhookEngine
 
-> A production-grade, portfolio-ready .NET 10 Webhook delivery infrastructure library. Designed for distributed systems with true enterprise reliability in mind.
+A .NET 10 webhook delivery service. It accepts events over HTTP, stores them in PostgreSQL, and delivers them with a background worker. Each delivery is signed with a per-endpoint secret using the [Standard Webhooks](https://www.standardwebhooks.com) scheme. Failed deliveries are retried with exponential backoff and jitter, endpoints that keep failing are cut off by a circuit breaker, and exhausted deliveries are dead-lettered and can be replayed.
 
-WebhookEngine is an open-source, scalable webhook delivery system that handles exactly what a modern distributed system needs: strict idempotency, durable queues, circuit breaking, and dead-lettering. 
+The goal is durable, retryable delivery rather than a fire-and-forget `HttpClient.PostAsync`.
 
-I built this because I noticed that most "webhook tutorials" just fire a `HttpClient.PostAsync` and call it a day. In the real world, endpoints fail, servers restart, and customer systems go down. This library solves that using **Polly**, **EF Core**, and a **Clean Vertical Slice Architecture**.
+## What it does
 
----
+- **Idempotent sends.** The `idempotencyKey` identifies an event per tenant. A repeat returns the original event id with `duplicate: true` and fans nothing out again. The event and its deliveries are written in one transaction.
+- **Retries with backoff and jitter.** A failed attempt is retried after a random delay in `[cap/2, cap]`, where `cap = BaseDelay × 2^(attempt−1)` capped at `MaxDelay`. Attempt limit and timings are configurable.
+- **Per-endpoint circuit breaker.** After `CircuitFailureThreshold` consecutive failures, deliveries to that endpoint pause for `CircuitCooldown`. Then one trial call goes through (half-open). A success closes the circuit, and a failure reopens it. Other endpoints are not affected. State is in-process, per worker.
+- **Dead-letter and replay.** After `MaxAttempts` (default 8) a delivery is dead-lettered with its reason recorded. `POST /api/deliveries/{id}/replay` resets it and starts a new retry cycle.
+- **Signed payloads.** Each request carries `webhook-id`, `webhook-timestamp`, and `webhook-signature` (`v1,` + base64 HMAC-SHA256 of `{id}.{timestamp}.{body}`), keyed with the endpoint's own `whsec_…` secret. The receiver checks the timestamp to reject replays.
 
-## 🌟 Key Features
-
-### Distributed-Systems First
-- **Idempotency Guarantee:** Deduplication based on the `Event-Id` header (At-least-once delivery with strict idempotency support).
-- **Exponential Backoff & Jitter:** Uses Polly's `Backoff.DecorrelatedJitterBackoffV2` algorithm to prevent thundering herds on recovery.
-- **Per-Destination Circuit Breakers:** If one customer's endpoint dies, only their circuit opens—other endpoints are unaffected.
-- **Dead Letter Queue (DLQ):** Auto-sweeping after 8 failed attempts, with manual replay support.
-
-### Production-Grade Polish
-- **Security:** HMAC-SHA256 Payload Signing (`X-Webhook-Signature`) and timestamp headers to prevent replay attacks.
-- **Multi-Tenant Design:** Tenant isolation built into the core domain.
-- **Observability:** Structured JSON logging ready for OpenTelemetry.
-
----
-
-## 🏗️ Architecture
-
-Instead of traditional layered mud, WebhookEngine uses **Vertical Slice Architecture** for the API and a pure **Domain-Driven Design (DDD)** core.
+## Architecture
 
 ```
-WebhookEngine.Domain       (No dependencies, pure C# records)
-WebhookEngine.Core         (The library itself, HMAC signing, Delivery orchestration)
-WebhookEngine.Infrastructure (EF Core configurations, PostgreSQL integration)
-WebhookEngine.Api          (Minimal API endpoints mapped by feature)
-WebhookEngine.Worker       (Background IHostedService for processing pending deliveries)
+WebhookEngine.Domain          entities and state transitions (no dependencies)
+WebhookEngine.Core            fan-out, idempotency, replay, retry policy, circuit breaker, signing
+WebhookEngine.Infrastructure  EF Core + PostgreSQL, repositories, migrations
+WebhookEngine.Api             Minimal API, one vertical slice per feature
+WebhookEngine.Worker          BackgroundService that delivers pending deliveries
 ```
 
-## 🚀 Getting Started
+## Getting started
 
-1. Ensure you have Docker running for PostgreSQL.
-2. Spin up the infrastructure:
-   ```bash
-   docker-compose up -d
-   ```
-3. Run the API and the Worker simultaneously.
-   ```bash
-   dotnet run --project WebhookEngine.Api
-   dotnet run --project WebhookEngine.Worker
-   ```
+Needs .NET 10 and PostgreSQL on `localhost:5432` (user `postgres`, password `admin`, database `webhook_engine`). `docker-compose up -d` starts one; I have not verified that file on a machine with Docker.
 
-### 1. Registering an Endpoint
+```bash
+dotnet run --project WebhookEngine.Api      # runs migrations on startup
+dotnet run --project WebhookEngine.Worker   # run alongside the API
+dotnet test WebhookEngine.slnx              # needs Postgres; drops test_webhook_engine
+```
+
+Swagger UI is at `/swagger` in Development.
+
+### 1. Registering an endpoint
 
 ```bash
 POST /api/endpoints
 {
   "tenantId": "c0a80121-0000-0000-0000-000000000000",
-  "url": "https://httpbin.org/post",
+  "url": "https://example.com/webhooks",
   "subscribedEvents": ["invoice.*"]
 }
 ```
 
-### 2. Sending an Event
+The response is `{ "id": "…", "secret": "whsec_…" }`. The secret is returned once. Give it to the receiver so it can verify signatures.
+
+### 2. Sending an event
 
 ```bash
 POST /api/webhooks/send
@@ -70,20 +58,67 @@ POST /api/webhooks/send
   "idempotencyKey": "evt_998877"
 }
 ```
-*The Worker will immediately pick this up from PostgreSQL and dispatch it to `httpbin.org/post` with a valid `X-Webhook-Signature`.*
 
----
+Returns `202` with `{ "eventId": "…", "duplicate": false }`. Sending the same `idempotencyKey` again returns `duplicate: true` with the same `eventId`.
 
-## 🛠️ How to Add a New Feature
+### 3. Replaying a dead-lettered delivery
 
-This project uses **Vertical Slices**. To add a new API endpoint (e.g., `GetDeliveryHistory`):
+```bash
+POST /api/deliveries/{deliveryId}/replay
+```
 
-1. **Create a Folder:** Navigate to `WebhookEngine.Api/Features/` and create `GetDeliveryHistory/`.
-2. **Add the Code:** Create `GetDeliveryHistoryFeature.cs` containing your Minimal API `MapEndpoint()` method.
-3. **Register It:** Call `GetDeliveryHistoryFeature.MapEndpoint(app);` in `Program.cs`.
+Returns `202` when replayed, `404` for an unknown id, and `409` if the delivery is not dead-lettered.
 
-*No hunting across 5 projects to wire up controllers, interfaces, and services!*
+### Verifying a signature
 
----
+Receivers recompute the signature with `StandardWebhookSigner.Verify`, using the raw request body and the secret from step 1. The helper is in `WebhookEngine.Core`, and any Standard Webhooks library works as well.
 
-*SEO tags: .NET 10 Webhooks, C# Webhook Architecture, Distributed Systems .NET, Polly Retry C#, EF Core PostgreSQL JSONB, Minimal API Vertical Slice Architecture, Open Source Webhook Delivery C#, C# Idempotency Pattern, CQRS C# Example, Senior .NET Developer Portfolio.*
+```csharp
+using WebhookEngine.Core.Signing;
+
+var valid = StandardWebhookSigner.Verify(
+    secret: "whsec_…",                                  // from POST /api/endpoints
+    messageId: request.Headers["webhook-id"]!,
+    timestampHeader: request.Headers["webhook-timestamp"]!,
+    payload: rawBody,                                   // the exact request body, not re-serialised
+    signatureHeader: request.Headers["webhook-signature"]!,
+    now: DateTimeOffset.UtcNow,
+    tolerance: TimeSpan.FromMinutes(5));
+
+if (!valid) return Results.Unauthorized();
+```
+
+## Configuration
+
+`WebhookEngine.Worker/appsettings.json`:
+
+```json
+"Delivery": {
+  "MaxAttempts": 8,
+  "BaseDelay": "00:00:02",
+  "MaxDelay": "01:00:00",
+  "CircuitFailureThreshold": 5,
+  "CircuitCooldown": "00:01:00"
+}
+```
+
+## Known limitations
+
+These are not implemented yet:
+
+- **Multiple workers.** Deliveries have no row locking, so two worker instances can send the same delivery. Run one worker for now.
+- **Circuit state is per process.** Each worker has its own breakers.
+- **Secrets are plaintext in the database.** Signing needs the key, so the secret is stored as-is. Encryption at rest is planned.
+- **Endpoints created before the signing-secret migration** must be registered again, because their stored value was a hash.
+- **No API authentication.** The caller supplies `tenantId`. Authentication is planned.
+- **Observability** is `ILogger` output only. Structured JSON and OpenTelemetry are planned.
+- **Worker HTTP path** (headers, real HTTP failures, dead-lettering from a live endpoint) is not covered by automated tests. The retry, circuit breaker, signing and replay logic is.
+- **Header change.** Older `X-Webhook-Signature` and `X-Webhook-Timestamp` headers were replaced by the Standard Webhooks headers. Receivers must update their verification.
+
+## Project layout for new features
+
+Features are vertical slices. To add an endpoint such as `GetDeliveryHistory`:
+
+1. Create `WebhookEngine.Api/Features/GetDeliveryHistory/GetDeliveryHistoryFeature.cs` with a `MapEndpoint()` method.
+2. Call `GetDeliveryHistoryFeature.MapEndpoint(app);` in `Program.cs`.
+3. Put the logic behind `IWebhookClient` in Core, and the data access behind `IWebhookRepository`.

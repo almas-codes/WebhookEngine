@@ -1,6 +1,7 @@
 using WebhookEngine.Core;
 using WebhookEngine.Infrastructure;
 using WebhookEngine.Api.Features.RegisterEndpoint;
+using WebhookEngine.Api.Features.ReplayDelivery;
 using WebhookEngine.Api.Features.SendWebhook;
 using Microsoft.EntityFrameworkCore;
 
@@ -30,6 +31,7 @@ app.UseHttpsRedirection();
 
 RegisterEndpointFeature.MapEndpoint(app);
 SendWebhookFeature.MapEndpoint(app);
+ReplayDeliveryFeature.MapEndpoint(app);
 
 app.Run();
 

@@ -10,7 +10,7 @@ public sealed class EndpointConfiguration : IEntityTypeConfiguration<Endpoint>
     {
         builder.HasKey(e => e.Id);
         builder.Property(e => e.Url).IsRequired().HasMaxLength(2000);
-        builder.Property(e => e.SigningSecretHash).IsRequired().HasMaxLength(256);
+        builder.Property(e => e.SigningSecret).IsRequired().HasMaxLength(256);
         builder.Property(e => e.RotatingSecretHash).HasMaxLength(256);
         builder.Property(e => e.Status).HasConversion<string>();
         // Postgres array mapping for subscribed events

@@ -39,6 +39,9 @@ namespace WebhookEngine.Infrastructure.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<DateTimeOffset?>("ReplayedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("Id");
 
                     b.HasIndex("DeliveryId");
@@ -126,7 +129,7 @@ namespace WebhookEngine.Infrastructure.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
-                    b.Property<string>("SigningSecretHash")
+                    b.Property<string>("SigningSecret")
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");

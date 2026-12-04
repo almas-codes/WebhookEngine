@@ -24,10 +24,10 @@ public static class SendWebhookFeature
             };
 
             // delegates the routing and queueing to the core engine
-            await client.SendAsync(webhookEvent, ct);
+            var result = await client.SendAsync(webhookEvent, ct);
 
-            // always return 202 accepted since delivery is async
-            return Results.Accepted();
+            // always 202: delivery is async. a repeated idempotency key returns the original event id with duplicate = true
+            return Results.Accepted(value: new { result.EventId, result.Duplicate });
         })
         .WithTags("Webhooks");
     }

@@ -2,11 +2,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using WebhookEngine.Core.Delivery;
+using WebhookEngine.Core.Resilience;
+using WebhookEngine.Core.Signing;
 using WebhookEngine.Domain;
 using WebhookEngine.Infrastructure;
 using System.Net.Http;
 using System.Text;
-using WebhookEngine.Core.Signing;
 
 namespace WebhookEngine.Worker;
 
@@ -14,11 +17,19 @@ public class DeliveryWorker : BackgroundService
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<DeliveryWorker> _logger;
+    private readonly EndpointCircuitBreaker _circuitBreaker;
+    private readonly DeliveryOptions _options;
 
-    public DeliveryWorker(IServiceProvider serviceProvider, ILogger<DeliveryWorker> logger)
+    public DeliveryWorker(
+        IServiceProvider serviceProvider,
+        ILogger<DeliveryWorker> logger,
+        EndpointCircuitBreaker circuitBreaker,
+        IOptions<DeliveryOptions> options)
     {
         _serviceProvider = serviceProvider;
         _logger = logger;
+        _circuitBreaker = circuitBreaker;
+        _options = options.Value;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -64,71 +75,97 @@ public class DeliveryWorker : BackgroundService
         }
     }
 
-    private async Task ProcessDeliveryAsync(Delivery delivery, AppDbContext dbContext, IHttpClientFactory httpClientFactory, CancellationToken cancellationToken)
+    private async Task ProcessDeliveryAsync(WebhookEngine.Domain.Delivery delivery, AppDbContext dbContext, IHttpClientFactory httpClientFactory, CancellationToken cancellationToken)
     {
         var endpoint = await dbContext.Endpoints.FindAsync(new object[] { delivery.EndpointId }, cancellationToken);
         var webhookEvent = await dbContext.WebhookEvents.FindAsync(new object[] { delivery.EventId }, cancellationToken);
 
-        if (endpoint == null || webhookEvent == null) return;
+        if (endpoint == null || webhookEvent == null)
+        {
+            // nothing left to send; dead-letter it so it does not stay pending forever
+            DeadLetter(delivery, "endpoint or event no longer exists", dbContext);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+
+        // an open circuit defers the delivery without spending an attempt
+        if (!_circuitBreaker.TryAcquire(endpoint.Id, now, out var retryAt))
+        {
+            delivery.ScheduleRetry(retryAt);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
 
         delivery.AttemptCount++;
         var attempt = new DeliveryAttempt { DeliveryId = delivery.Id, AttemptNumber = delivery.AttemptCount };
 
         try
         {
+            if (string.IsNullOrEmpty(endpoint.SigningSecret))
+                throw new InvalidOperationException("endpoint has no signing secret.");
+
             var client = httpClientFactory.CreateClient("WebhookClient");
             var request = new HttpRequestMessage(HttpMethod.Post, endpoint.Url);
-            
+
             var payload = webhookEvent.PayloadJson;
-            // compute signature so the receiver knows it actually came from us
-            var signature = HmacSigner.GenerateSignature(payload, "MasterSecretKey123!"); 
-            
+            // standard webhooks headers: the id stays the same across retries so receivers can deduplicate
+            var messageId = delivery.Id.ToString();
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
-            request.Headers.Add("X-Webhook-Signature", signature);
-            request.Headers.Add("X-Webhook-Timestamp", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+            request.Headers.Add("webhook-id", messageId);
+            request.Headers.Add("webhook-timestamp", timestamp.ToString());
+            request.Headers.Add("webhook-signature", StandardWebhookSigner.Sign(endpoint.SigningSecret, messageId, timestamp, payload));
             request.Headers.Add("Event-Id", webhookEvent.IdempotencyKey);
 
             var startTime = DateTimeOffset.UtcNow;
-            var response = await client.SendAsync(request, cancellationToken);
+            using var response = await client.SendAsync(request, cancellationToken);
             attempt.Duration = DateTimeOffset.UtcNow - startTime;
 
             attempt.HttpStatusCode = (int)response.StatusCode;
 
             if (response.IsSuccessStatusCode)
             {
-                delivery.Status = DeliveryStatus.Delivered;
-                delivery.DeliveredAt = DateTimeOffset.UtcNow;
+                _circuitBreaker.RecordSuccess(endpoint.Id);
+                delivery.MarkDelivered(DateTimeOffset.UtcNow);
             }
             else
             {
-                HandleFailure(delivery, attempt, $"HTTP {(int)response.StatusCode}");
+                HandleFailure(delivery, endpoint, attempt, $"HTTP {(int)response.StatusCode}", dbContext);
             }
         }
         catch (Exception ex)
         {
-            // catch network errors or timeouts
-            HandleFailure(delivery, attempt, ex.Message);
+            // catch network errors, timeouts and missing secrets
+            HandleFailure(delivery, endpoint, attempt, ex.Message, dbContext);
         }
 
         dbContext.DeliveryAttempts.Add(attempt);
         await dbContext.SaveChangesAsync(cancellationToken);
     }
 
-    private void HandleFailure(Delivery delivery, DeliveryAttempt attempt, string error)
+    private void HandleFailure(WebhookEngine.Domain.Delivery delivery, Endpoint endpoint, DeliveryAttempt attempt, string error, AppDbContext dbContext)
     {
         attempt.ErrorMessage = error;
 
-        // stop trying after 8 attempts (roughly maps to standard DLQ patterns)
-        if (delivery.AttemptCount >= 8)
+        var now = DateTimeOffset.UtcNow;
+        _circuitBreaker.RecordFailure(endpoint.Id, now);
+
+        if (delivery.AttemptCount >= _options.MaxAttempts)
         {
-            delivery.Status = DeliveryStatus.DeadLettered;
-            delivery.NextAttemptAt = null;
+            DeadLetter(delivery, error, dbContext);
         }
         else
         {
-            // simple exponential backoff: 2s, 4s, 8s, etc.
-            var backoffSeconds = Math.Pow(2, delivery.AttemptCount);
-            delivery.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(backoffSeconds);
+            delivery.ScheduleRetry(now + RetryPolicy.ComputeDelay(delivery.AttemptCount, _options, Random.Shared));
         }
+    }
+
+    private static void DeadLetter(WebhookEngine.Domain.Delivery delivery, string reason, AppDbContext dbContext)
+    {
+        delivery.DeadLetter();
+        dbContext.DeadLetterEntries.Add(new DeadLetterEntry { DeliveryId = delivery.Id, Reason = reason });
     }
 }

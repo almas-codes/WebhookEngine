@@ -12,7 +12,8 @@ public sealed class Endpoint
     public Guid Id { get; init; } = Guid.NewGuid();
     public Guid TenantId { get; init; }
     public required string Url { get; init; }
-    public required string SigningSecretHash { get; init; }
+    // per-endpoint secret in Standard Webhooks format (whsec_...). stored as-is because signing needs the key.
+    public required string SigningSecret { get; init; }
     public string? RotatingSecretHash { get; init; }
     public List<string> SubscribedEventPatterns { get; init; } = new();
     public EndpointStatus Status { get; set; } = EndpointStatus.Active;
