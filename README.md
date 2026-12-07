@@ -27,6 +27,46 @@ Most webhook examples call `HttpClient.PostAsync` once and move on. A receiver t
 
 It is a small, readable reference implementation. Use it to learn the delivery semantics, or as a starting point. It is not a hosted service.
 
+## Why it's the right choice
+
+- **Each endpoint has its own signing secret.** Deliveries carry Standard Webhooks headers, so any Standard Webhooks library can verify them. A leaked secret affects one endpoint, not the whole tenant.
+- **Secrets are encrypted at rest with AES-256-GCM.** The key comes from configuration, not the database. A database dump alone does not reveal signing secrets.
+- **Outbound calls are checked twice against SSRF.** Registration rejects internal addresses, and the worker re-checks the resolved IP at connect time and does not follow redirects. A public hostname that points at an internal address is refused.
+- **Repeated sends are ignored.** A unique index on `(TenantId, IdempotencyKey)` means a producer can retry a send safely. The repeat returns the original event id and creates no new deliveries.
+- **Failed deliveries can be replayed.** Deliveries that exhaust `MaxAttempts` are dead-lettered with the last error. `POST /api/deliveries/{id}/replay` restarts them, and every attempt stays in the attempt log.
+
+## How it compares
+
+| Option | What it is | Pick it instead when |
+|---|---|---|
+| **Svix** | A webhook sending service with a hosted offering and a customer-facing portal. | You want a hosted service with a dashboard and do not want to run a worker. |
+| **Hookdeck** | A hosted event gateway that queues, retries and shows webhooks in a dashboard. It is strongest for receiving webhooks from third parties. | You need inbound buffering and a managed dashboard, or you want retries without running your own worker. |
+| **Homemade `HttpClient` loop** | A `PostAsync` call, often with a `for` loop or a timer. | Sends are best-effort, there are only a few receivers, or you are prototyping. Nothing is stored, so a crash loses the event. |
+| **Queue with a worker** (Azure Service Bus, RabbitMQ) | A message broker plus your own consumer that calls receivers. | You already run a broker and need several competing consumers. You would then write the signing, SSRF guard and retry logic yourself. |
+
+This project is the wrong choice when:
+
+- You need a hosted service or a web dashboard for your customers. There is no UI.
+- You need more than one worker in production. Deliveries have no row locking yet.
+- You need API authentication or tenant authorization. There is none yet, and `TenantId` comes from the caller.
+- You need exactly-once delivery. Delivery is at-least-once.
+
+## Key facts
+
+| Item | Value |
+|---|---|
+| .NET version | 10 (`net10.0`) |
+| Tests | 84 passing (`dotnet test WebhookEngine.slnx`, against local PostgreSQL) |
+| License | MIT |
+| Storage | PostgreSQL (EF Core with Npgsql; payloads stored as `jsonb`) |
+| Signing standard | [Standard Webhooks](https://www.standardwebhooks.com) (HMAC-SHA256, `v1,` signatures) |
+
+## Who it is for
+
+- **Developers learning webhook delivery.** The retry, circuit breaker and dead-letter code is short enough to read in one sitting.
+- **Teams building an internal or early-stage webhook sender.** You get a working base you can change, instead of starting from a bare `HttpClient` call.
+- **.NET developers who need Standard Webhooks signing or SSRF-safe outbound HTTP.** Treat it as a reference. Add authentication and a second worker design before running it in production.
+
 ## Quick start
 
 Requirements: .NET 10 SDK and PostgreSQL on `localhost:5432` (user `postgres`, password `admin`, database `webhook_engine`). I verified with PostgreSQL 17.2. `docker-compose up -d` should start a matching database, but I have not verified that file.
