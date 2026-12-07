@@ -33,7 +33,7 @@ Run from the repo root.
 - Run Worker: `dotnet run --project WebhookEngine.Worker` (unverified). Run it alongside the API.
 - Both hosts call `DatabaseInitializer.InitializeAsync` on startup (migrations, then re-encryption of any plaintext secret), so no separate migrate step is needed.
 - Both hosts need `SecretProtection:Key` (base64 of 32 bytes, the same in both). Development uses the key in `appsettings.Development.json`; elsewhere set `SecretProtection__Key`. Development also sets `EndpointUrls:AllowHttp` and `AllowPrivateNetworks` to `true` for local receivers; production defaults are `false`.
-- Test: `dotnet test WebhookEngine.slnx` (verified: 22 passing against local Postgres). Tests need Postgres on `localhost:5432`, and they drop and recreate the `test_webhook_engine` database.
+- Test: `dotnet test WebhookEngine.slnx` (verified: 84 passing against local Postgres). Tests need Postgres on `localhost:5432`, and they drop and recreate the `test_webhook_engine` database.
 - Add migration: `dotnet ef migrations add <Name> --project WebhookEngine.Infrastructure --startup-project WebhookEngine.Api` (verified with the `dotnet-ef` 10.0.12 tool, which warns that it is older than the 10.0.15 runtime; both work).
 - Format: `dotnet format WebhookEngine.slnx` (unverified; there is no repo style config).
 

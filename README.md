@@ -2,7 +2,7 @@
 
 WebhookEngine is an open-source .NET 10 webhook delivery service: it stores events in PostgreSQL, delivers them with a background worker signed per [Standard Webhooks](https://www.standardwebhooks.com), retries failures with exponential backoff and jitter, trips a per-endpoint circuit breaker, and dead-letters deliveries that can be replayed.
 
-No build or license badge yet: the repository has no CI workflow and no LICENSE file.
+MIT licensed. No build badge yet: the repository has no CI workflow.
 
 ## Features
 
@@ -204,8 +204,8 @@ Planned, not built:
 - Structured JSON logs and OpenTelemetry metrics.
 - Automated tests for the worker's HTTP path.
 - Endpoint and dead-letter listing APIs.
-- CI workflow, and a LICENSE file.
+- CI workflow.
 
 ## License
 
-No license file has been added yet, so the project has no open-source license. Ask the maintainer before reusing the code.
+MIT. See [LICENSE](LICENSE).
