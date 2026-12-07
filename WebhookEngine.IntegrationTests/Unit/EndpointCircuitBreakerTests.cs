@@ -53,6 +53,22 @@ public class EndpointCircuitBreakerTests
     }
 
     [Fact]
+    public void TryAcquire_TrialNeverReportsBack_AllowsNewTrialAfterCooldown()
+    {
+        // a trial whose outcome is never recorded (for example the worker crashed) must not block the endpoint forever
+        var breaker = CreateBreaker();
+        var endpointId = Guid.NewGuid();
+        TripCircuit(breaker, endpointId);
+        var trialTime = Start.Add(Cooldown);
+        breaker.TryAcquire(endpointId, trialTime, out _).Should().BeTrue();
+
+        breaker.TryAcquire(endpointId, trialTime.AddSeconds(30), out var retryAt).Should().BeFalse("the trial still holds its lease");
+        retryAt.Should().Be(trialTime.Add(Cooldown));
+
+        breaker.TryAcquire(endpointId, trialTime.Add(Cooldown), out _).Should().BeTrue("the abandoned trial's lease has expired");
+    }
+
+    [Fact]
     public void RecordFailure_TrialFails_ReopensCircuit()
     {
         var breaker = CreateBreaker();

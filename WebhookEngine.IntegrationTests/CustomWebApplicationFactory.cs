@@ -13,6 +13,10 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        // test with the production url rules, not the relaxed development ones
+        builder.UseSetting("EndpointUrls:AllowHttp", "false");
+        builder.UseSetting("EndpointUrls:AllowPrivateNetworks", "false");
+
         builder.ConfigureTestServices(services =>
         {
             var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<AppDbContext>));

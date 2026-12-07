@@ -7,6 +7,9 @@ No build or license badge yet: the repository has no CI workflow and no LICENSE 
 ## Features
 
 - **Signed deliveries** using Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`: `v1,` + base64 HMAC-SHA256). Each endpoint has its own `whsec_…` secret.
+- **Secrets encrypted at rest** with AES-256-GCM. The key comes from configuration, never from the database, and only `enc:v1:…` ciphertext is stored.
+- **SSRF protection.** Endpoint URLs must be `https` and must not point to loopback, private, link-local or cloud-metadata addresses. The worker re-checks every resolved IP address when it connects, so a host name that resolves to an internal address is refused too. Redirects are not followed.
+- **Input validation.** Bad URLs, missing fields, non-JSON payloads and over-long keys get a `400` with the field name, not a `500` from the database.
 - **Signature verification** helper, `StandardWebhookSigner.Verify`, with a replay window on the timestamp.
 - **Retries with exponential backoff and equal jitter.** The delay is random in `[cap/2, cap]`, where `cap = BaseDelay × 2^(attempt−1)`, limited by `MaxDelay`.
 - **Per-endpoint circuit breaker.** After `CircuitFailureThreshold` consecutive failures, calls to that endpoint pause for `CircuitCooldown`, then one trial call goes through. Other endpoints keep sending.
@@ -16,7 +19,7 @@ No build or license badge yet: the repository has no CI workflow and no LICENSE 
 - **Attempt log.** Every try is stored as a `DeliveryAttempt` with HTTP status, duration and error.
 - **EF Core migrations** applied on startup for both the API and the worker.
 
-Not yet: authentication, multiple worker instances, encrypted secrets. See [Roadmap](#roadmap).
+Not yet: authentication, multiple worker instances. See [Roadmap](#roadmap).
 
 ## Why WebhookEngine
 
@@ -34,6 +37,8 @@ dotnet run --project WebhookEngine.Api      # http://localhost:5066, Swagger at 
 dotnet run --project WebhookEngine.Worker   # in a second terminal
 dotnet test WebhookEngine.slnx              # drops and recreates test_webhook_engine
 ```
+
+In Development, both apps use a development-only encryption key from `appsettings.Development.json` and allow `http://localhost` receivers. Anywhere else, set a real key first (see [Configuration](#configuration)).
 
 Register an endpoint. The response contains the secret, which is shown once:
 
@@ -110,6 +115,16 @@ Set in `WebhookEngine.Worker/appsettings.json` under `Delivery`, or with environ
 
 The worker's HTTP client times out each attempt after 30 seconds.
 
+Security settings, for both the API and the worker:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SecretProtection:Key` | none, required | Base64 of 32 random bytes (`openssl rand -base64 32`). Encrypts endpoint secrets. Use the same key in the API and the worker, and set it as the `SecretProtection__Key` environment variable outside Development. Startup fails without it. |
+| `EndpointUrls:AllowHttp` | `false` | Accept plain `http` receiver URLs. Development only. |
+| `EndpointUrls:AllowPrivateNetworks` | `false` | Accept loopback and private-network receivers. Development only. |
+
+A delivery whose endpoint has an unusable secret or a disallowed URL is dead-lettered at once, with the reason. It does not spend attempts or count against the receiver's circuit.
+
 ## FAQ
 
 **How do I retry webhooks in .NET?**
@@ -134,14 +149,17 @@ The `idempotencyKey` is unique per tenant. A repeat returns the original `eventI
 Not safely yet. Deliveries have no row locking, so two workers can send the same delivery. Run one worker. Circuit state is also per process.
 
 **Where are endpoint secrets stored?**
-In plaintext in the `Endpoints` table, because signing needs the key. Encryption at rest is on the roadmap.
+Encrypted in the `Endpoints` table with AES-256-GCM, as `enc:v1:` plus base64 of nonce, ciphertext and tag. The key lives in configuration, so a database dump alone does not reveal secrets. Rows written before encryption existed are re-encrypted at startup.
+
+**Can a caller make the worker call internal services (SSRF)?**
+Not by default. Registration rejects non-`https` URLs and loopback, private, link-local and metadata addresses. The worker resolves the host itself and connects only to public addresses, so DNS tricks are refused at connect time too. It does not follow redirects.
 
 ## Roadmap
 
 Planned, not built:
 
 - Row locking or leases so several workers can share the queue safely.
-- Encrypted storage for endpoint secrets, with key rotation.
+- Rotation of the secret encryption key, and per-endpoint signing-secret rotation.
 - API authentication and tenant authorization.
 - Structured JSON logs and OpenTelemetry metrics.
 - Automated tests for the worker's HTTP path.

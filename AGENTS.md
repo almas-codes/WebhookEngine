@@ -17,11 +17,11 @@ WebhookEngine is a .NET 10 webhook delivery service. A Minimal API accepts endpo
 | Path | Responsibility |
 |---|---|
 | `WebhookEngine.Domain/` | Entities and enums only, no dependencies: `Endpoint`, `WebhookEventRecord`, `Delivery` (+`DeliveryStatus`, state transitions `MarkDelivered`/`ScheduleRetry`/`DeadLetter`/`Replay`), `DeliveryAttempt`, `DeadLetterEntry` (+`ReplayedAt`). |
-| `WebhookEngine.Core/` | Abstractions (`Abstractions/IWebhookClient.cs`, `Abstractions/IWebhookRepository.cs`), fan-out, duplicate handling and replay (`Delivery/WebhookClient.cs`), `Delivery/DeliveryOptions.cs` (config), `Delivery/RetryPolicy.cs` (backoff + jitter), `Resilience/EndpointCircuitBreaker.cs` (in-process, per endpoint), `Signing/StandardWebhookSigner.cs` (sign + verify), `AddWebhookEngineCore()`. |
-| `WebhookEngine.Infrastructure/` | `AppDbContext`, `IEntityTypeConfiguration<T>` classes in `Configurations/`, `Repositories/WebhookRepository.cs`, EF migrations in `Migrations/`, `AddInfrastructure(IConfiguration)`. |
+| `WebhookEngine.Core/` | Abstractions (`Abstractions/IWebhookClient.cs`, `Abstractions/IWebhookRepository.cs`), fan-out, duplicate handling and replay (`Delivery/WebhookClient.cs`), `Delivery/DeliveryOptions.cs` (config), `Delivery/RetryPolicy.cs` (backoff + jitter), `Resilience/EndpointCircuitBreaker.cs` (in-process, per endpoint, half-open trial holds a lease), `Signing/StandardWebhookSigner.cs` (sign + verify + `IsValidSecret`), `Signing/SecretProtector.cs` (AES-256-GCM encryption of secrets at rest), `Security/WebhookUrlPolicy.cs` + `Security/EndpointUrlOptions.cs` (SSRF rules), `AddWebhookEngineCore()`. |
+| `WebhookEngine.Infrastructure/` | `AppDbContext` (encrypts `Endpoint.SigningSecret` through a value converter), `IEntityTypeConfiguration<T>` classes in `Configurations/`, `Repositories/WebhookRepository.cs`, EF migrations in `Migrations/`, `DatabaseInitializer.cs` (migrate, then re-encrypt plaintext secrets), `AddInfrastructure(IConfiguration)` (loads `SecretProtection:Key`, fails fast without it). |
 | `WebhookEngine.Api/` | Minimal API host. Endpoints live in vertical slices under `Features/<Name>/<Name>Feature.cs`. Exposes `public partial class Program` for tests. |
-| `WebhookEngine.Worker/` | `DeliveryWorker.cs`, the polling `BackgroundService` that delivers webhooks, applies the circuit breaker and dead-letters. `appsettings.json` has the `Delivery` section. |
-| `WebhookEngine.IntegrationTests/` | `WebApplicationFactory<Program>` tests against a real Postgres (`DeliveryLifecycleTests`, `WebhookDeliveryTests`, in the `"Database"` collection) and pure unit tests in `Unit/` (retry policy, circuit breaker, signer). |
+| `WebhookEngine.Worker/` | `DeliveryWorker.cs`, the polling `BackgroundService` that delivers webhooks, applies the circuit breaker and dead-letters. `GuardedHttpHandler.cs`, the `SocketsHttpHandler` that resolves hosts itself and connects only to addresses the URL policy allows (no redirects). `appsettings.json` has the `Delivery` and `EndpointUrls` sections. |
+| `WebhookEngine.IntegrationTests/` | `WebApplicationFactory<Program>` tests against a real Postgres (`DeliveryLifecycleTests`, `WebhookDeliveryTests`, `SecurityTests`, in the `"Database"` collection; the factory forces the strict production URL rules) and pure unit tests in `Unit/` (retry policy, circuit breaker, signer, secret protector, URL policy). |
 
 Dependency direction: `Domain` <- `Core` <- `Infrastructure` (implements Core's `IWebhookRepository`) <- `Api` and `Worker` <- `IntegrationTests`. Domain must not reference anything. Core must not reference Infrastructure or EF.
 
@@ -31,13 +31,14 @@ Run from the repo root.
 - Database: `docker-compose up -d` (unverified, no Docker on the verifying machine). This starts Postgres on `localhost:5432` with user `postgres`, password `admin`, and database `webhook_engine`, matching `ConnectionStrings:DefaultConnection` in both `appsettings.json` files.
 - Run API: `dotnet run --project WebhookEngine.Api` (unverified). It listens on `http://localhost:5066`, or `https://localhost:7087` with the `https` profile. Swagger is at `/swagger`.
 - Run Worker: `dotnet run --project WebhookEngine.Worker` (unverified). Run it alongside the API.
-- Both hosts call `Database.Migrate()` on startup, so no separate migrate step is needed.
+- Both hosts call `DatabaseInitializer.InitializeAsync` on startup (migrations, then re-encryption of any plaintext secret), so no separate migrate step is needed.
+- Both hosts need `SecretProtection:Key` (base64 of 32 bytes, the same in both). Development uses the key in `appsettings.Development.json`; elsewhere set `SecretProtection__Key`. Development also sets `EndpointUrls:AllowHttp` and `AllowPrivateNetworks` to `true` for local receivers; production defaults are `false`.
 - Test: `dotnet test WebhookEngine.slnx` (verified: 22 passing against local Postgres). Tests need Postgres on `localhost:5432`, and they drop and recreate the `test_webhook_engine` database.
 - Add migration: `dotnet ef migrations add <Name> --project WebhookEngine.Infrastructure --startup-project WebhookEngine.Api` (verified with the `dotnet-ef` 10.0.12 tool, which warns that it is older than the 10.0.15 runtime; both work).
 - Format: `dotnet format WebhookEngine.slnx` (unverified; there is no repo style config).
 
 ## Architecture and flow
-1. `POST /api/endpoints` (`Features/RegisterEndpoint/RegisterEndpointFeature.cs`) generates a Standard Webhooks secret (`whsec_` + 32 random bytes, base64), stores it as `Endpoint.SigningSecret`, saves the endpoint via `IWebhookClient.RegisterEndpointAsync`, and returns `{ id, secret }` once (200).
+1. `POST /api/endpoints` (`Features/RegisterEndpoint/RegisterEndpointFeature.cs`) validates the request (tenant, URL policy, at least one event pattern; `400` with field names otherwise), generates a Standard Webhooks secret (`whsec_` + 32 random bytes, base64), stores it encrypted as `Endpoint.SigningSecret`, saves the endpoint via `IWebhookClient.RegisterEndpointAsync`, and returns `{ id, secret }` once (200).
 2. `POST /api/webhooks/send` (`Features/SendWebhook/SendWebhookFeature.cs`) builds a `WebhookEventRecord` and calls `IWebhookClient.SendAsync`, which returns 202 with `{ eventId, duplicate }`.
 3. `WebhookClient.SendAsync` treats `IdempotencyKey` (per tenant) as the client event id:
    - If an event with that key exists, it returns the original `EventId` with `duplicate: true` and writes nothing.
@@ -65,7 +66,7 @@ Run from the repo root.
 - DI is registered through `IServiceCollection` extension methods in each project's `DependencyInjection.cs`. Services are `Scoped`, except the circuit breaker, which is a singleton. Constructor injection stores them in `_camelCase` readonly fields.
 - Code is async end to end: every async method has the `Async` suffix and passes `CancellationToken` through, defaulting to `default` on interfaces.
 - `Endpoint` and `Delivery` collide with ASP.NET and namespace names, so use the fully qualified `WebhookEngine.Domain.Endpoint` / `WebhookEngine.Domain.Delivery` where the code already does.
-- Error handling: endpoints have no validation or try/catch. The worker catches per cycle and per delivery and logs through `ILogger<T>`.
+- Error handling: endpoints validate input in a private `Validate` method and return `Results.ValidationProblem`; there is no try/catch. The worker catches per cycle and per delivery and logs through `ILogger<T>`. Our own configuration errors (invalid secret, disallowed URL) dead-letter at once without spending attempts or touching the breaker; a shutdown cancellation is not counted as a failure.
 - Comments are short, lowercase, and explain intent.
 - Tests are named `Scenario_Action_ExpectedResult`. Database tests join the `"Database"` collection (`[Collection("Database")]`, shared `CustomWebApplicationFactory`) because each factory drops the test database. Use HTTP calls plus a direct `AppDbContext` check, and FluentAssertions `.Should()`. Pure logic gets unit tests in `Unit/`.
 
@@ -83,7 +84,7 @@ Run from the repo root.
   3. Generate a migration with `dotnet ef` (see Commands).
 - **Retry timing:** `Core/Delivery/RetryPolicy.cs` and the `Delivery` section (`DeliveryOptions`) in `WebhookEngine.Worker/appsettings.json`.
 - **Circuit breaker:** `Core/Resilience/EndpointCircuitBreaker.cs`, wired in `DeliveryWorker.ProcessDeliveryAsync`.
-- **Delivery, dead-letter or signing behaviour:** change `WebhookEngine.Worker/DeliveryWorker.cs` (`ProcessDeliveryAsync`, `HandleFailure`), `WebhookEngine.Worker/Program.cs` (resilience handler), or `Core/Signing/StandardWebhookSigner.cs`.
+- **Delivery, dead-letter or signing behaviour:** change `WebhookEngine.Worker/DeliveryWorker.cs` (`ProcessDeliveryAsync`, `HandleFailure`), `WebhookEngine.Worker/Program.cs` (HTTP client setup), `WebhookEngine.Worker/GuardedHttpHandler.cs` (connect-time address check), `Core/Security/WebhookUrlPolicy.cs` (URL and address rules), or `Core/Signing/StandardWebhookSigner.cs`.
 - **Event matching:** edit `MatchPattern` in `Infrastructure/Repositories/WebhookRepository.cs`.
 - **New test:** add a `[Fact]` class in `WebhookEngine.IntegrationTests/` with `[Collection("Database")]` and the shared factory, or a pure class in `Unit/`.
 
@@ -98,11 +99,12 @@ Run from the repo root.
 
   Changed with owner approval: the signing headers moved from `X-Webhook-Signature` / `X-Webhook-Timestamp` to the Standard Webhooks headers, and the signing key is now the per-endpoint secret. Do not change any of these further without explicit approval.
 - Known gaps, not features. Do not document them as working:
-  - Endpoint secrets are stored in plaintext in the `Endpoints` table (signing needs the key). Encryption at rest is planned.
-  - Endpoints registered before migration `AddEndpointSigningSecretAndDeadLetterReplay` hold an old hash in `SigningSecret`, which is not a usable key. They must be registered again.
+  - The secret encryption key cannot be rotated yet (there is one key, no key id in the ciphertext beyond `v1`).
+  - Endpoints registered before migration `AddEndpointSigningSecretAndDeadLetterReplay` hold an old hash, not a key. Migration `DisableEndpointsWithLegacySecretHash` disables them, and the worker dead-letters any pending delivery for them. They must be registered again.
+  - Replay is check-then-update: two concurrent replays of one delivery both return `202` (same end state).
   - The Worker has no row locking, so multiple Worker instances could double-deliver. Circuit breaker state is per process and is not shared between instances.
   - The API has no authentication, and `TenantId` is supplied by the caller.
-  - The Worker's HTTP path (signing headers, dead-letter on real HTTP failures) has no automated test. The retry, breaker, signer and replay logic do.
+  - The Worker's HTTP path (signing headers, connect-time SSRF guard, dead-letter on real HTTP failures) has no automated test; it was verified with a live run. The retry, breaker, signer, URL policy, encryption and replay logic have tests.
   - Observability is plain `ILogger` output. Structured JSON and OpenTelemetry are planned.
 - Never commit `bin/`, `obj/`, `.vs/`, or `*.user` (gitignored). Do not add packages without asking.
 - Before finishing: `dotnet build WebhookEngine.slnx` must show no new warnings or errors. Run `dotnet test WebhookEngine.slnx` when Postgres is available.

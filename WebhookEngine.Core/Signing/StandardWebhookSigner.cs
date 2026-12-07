@@ -45,8 +45,21 @@ public static class StandardWebhookSigner
         return false;
     }
 
-    private static byte[] DecodeSecret(string secret) =>
-        Convert.FromBase64String(secret.StartsWith(SecretPrefix, StringComparison.Ordinal)
-            ? secret[SecretPrefix.Length..]
-            : secret);
+    // a usable secret is "whsec_" followed by base64 of 24 to 64 bytes, as the spec requires.
+    // anything else (for example an old hash from before per-endpoint secrets) must never be used as a key.
+    public static bool IsValidSecret(string? secret)
+    {
+        if (string.IsNullOrEmpty(secret) || !secret.StartsWith(SecretPrefix, StringComparison.Ordinal)) return false;
+
+        Span<byte> key = stackalloc byte[64];
+        return Convert.TryFromBase64String(secret[SecretPrefix.Length..], key, out var length) && length >= 24;
+    }
+
+    private static byte[] DecodeSecret(string secret)
+    {
+        if (!IsValidSecret(secret))
+            throw new ArgumentException("signing secret must be whsec_ followed by base64 of 24 to 64 bytes.", nameof(secret));
+
+        return Convert.FromBase64String(secret[SecretPrefix.Length..]);
+    }
 }

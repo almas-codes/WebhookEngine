@@ -85,6 +85,28 @@ public class StandardWebhookSignerTests
         valid.Should().BeFalse("replays outside the tolerance window must be rejected");
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("whsec_")]
+    [InlineData("whsec_not-base64!")]
+    [InlineData("whsec_AAAAAAAAAAAAAAAA")] // 12 bytes: below the 24-byte minimum
+    // a base64 hash without the prefix, like the values stored before per-endpoint secrets
+    [InlineData("q5mXH0tZ0yH6c0J1m3vW2ZrVnZ0bQ2cR3nH8rL0pXxY=")]
+    public void IsValidSecret_NotAStandardWebhooksSecret_ReturnsFalse(string? secret)
+    {
+        StandardWebhookSigner.IsValidSecret(secret).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Sign_SecretWithoutPrefix_Throws()
+    {
+        // signing with a legacy hash would send signatures no receiver can verify, so it must fail loudly
+        var act = () => StandardWebhookSigner.Sign("q5mXH0tZ0yH6c0J1m3vW2ZrVnZ0bQ2cR3nH8rL0pXxY=", MessageId, 1, Payload);
+
+        act.Should().Throw<ArgumentException>();
+    }
+
     [Fact]
     public void Verify_HeaderWithSeveralSignatures_AcceptsWhenOneMatches()
     {

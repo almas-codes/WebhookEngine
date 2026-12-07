@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using WebhookEngine.Core.Delivery;
 using WebhookEngine.Core.Resilience;
+using WebhookEngine.Core.Security;
 using WebhookEngine.Core.Signing;
 using WebhookEngine.Domain;
 using WebhookEngine.Infrastructure;
@@ -19,17 +20,20 @@ public class DeliveryWorker : BackgroundService
     private readonly ILogger<DeliveryWorker> _logger;
     private readonly EndpointCircuitBreaker _circuitBreaker;
     private readonly DeliveryOptions _options;
+    private readonly EndpointUrlOptions _urlOptions;
 
     public DeliveryWorker(
         IServiceProvider serviceProvider,
         ILogger<DeliveryWorker> logger,
         EndpointCircuitBreaker circuitBreaker,
-        IOptions<DeliveryOptions> options)
+        IOptions<DeliveryOptions> options,
+        IOptions<EndpointUrlOptions> urlOptions)
     {
         _serviceProvider = serviceProvider;
         _logger = logger;
         _circuitBreaker = circuitBreaker;
         _options = options.Value;
+        _urlOptions = urlOptions.Value;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -88,6 +92,21 @@ public class DeliveryWorker : BackgroundService
             return;
         }
 
+        // configuration problems are ours, not the receiver's: dead-letter at once without spending attempts
+        // or counting a failure against the receiver's circuit
+        var configError = FindConfigurationError(endpoint);
+        if (configError != null)
+        {
+            _logger.LogWarning("Dead-lettering delivery {DeliveryId}: {Reason}", delivery.Id, configError);
+            DeadLetter(delivery, configError, dbContext);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        // number attempts across replays too: AttemptCount restarts at 0 on replay, the attempt log must not.
+        // counted before the breaker is asked, so nothing can fail between a granted trial and its recorded outcome
+        var previousAttempts = await dbContext.DeliveryAttempts.CountAsync(a => a.DeliveryId == delivery.Id, cancellationToken);
+
         var now = DateTimeOffset.UtcNow;
 
         // an open circuit defers the delivery without spending an attempt
@@ -99,15 +118,10 @@ public class DeliveryWorker : BackgroundService
         }
 
         delivery.AttemptCount++;
-        // number attempts across replays too: AttemptCount restarts at 0 on replay, the attempt log must not
-        var previousAttempts = await dbContext.DeliveryAttempts.CountAsync(a => a.DeliveryId == delivery.Id, cancellationToken);
         var attempt = new DeliveryAttempt { DeliveryId = delivery.Id, AttemptNumber = previousAttempts + 1 };
 
         try
         {
-            if (string.IsNullOrEmpty(endpoint.SigningSecret))
-                throw new InvalidOperationException("endpoint has no signing secret.");
-
             var client = httpClientFactory.CreateClient("WebhookClient");
             var request = new HttpRequestMessage(HttpMethod.Post, endpoint.Url);
 
@@ -138,14 +152,26 @@ public class DeliveryWorker : BackgroundService
                 HandleFailure(delivery, endpoint, attempt, $"HTTP {(int)response.StatusCode}", dbContext);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
-            // catch network errors, timeouts and missing secrets
+            // network errors, timeouts and refused connections count against the receiver.
+            // a shutdown does not: the delivery stays pending and nothing is saved
             HandleFailure(delivery, endpoint, attempt, ex.Message, dbContext);
         }
 
         dbContext.DeliveryAttempts.Add(attempt);
         await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    private string? FindConfigurationError(Endpoint endpoint)
+    {
+        if (!StandardWebhookSigner.IsValidSecret(endpoint.SigningSecret))
+            return "endpoint signing secret is missing or invalid; register the endpoint again.";
+
+        if (!WebhookUrlPolicy.TryValidate(endpoint.Url, _urlOptions, out var urlError))
+            return $"endpoint url is not allowed: {urlError}";
+
+        return null;
     }
 
     private void HandleFailure(WebhookEngine.Domain.Delivery delivery, Endpoint endpoint, DeliveryAttempt attempt, string error, AppDbContext dbContext)

@@ -36,8 +36,10 @@ public sealed class EndpointCircuitBreaker
                     return true;
 
                 case State.Open when now >= circuit.OpenUntil:
-                    // cool-down over: let exactly one trial call through
+                    // cool-down over: let exactly one trial call through.
+                    // the trial holds a lease; if its outcome is never recorded, another trial is allowed when it ends
                     circuit.State = State.HalfOpen;
+                    circuit.OpenUntil = now + _options.CircuitCooldown;
                     retryAt = default;
                     return true;
 
@@ -45,9 +47,15 @@ public sealed class EndpointCircuitBreaker
                     retryAt = circuit.OpenUntil;
                     return false;
 
+                case State.HalfOpen when now >= circuit.OpenUntil:
+                    // the previous trial never reported back (for example it crashed); grant a new one
+                    circuit.OpenUntil = now + _options.CircuitCooldown;
+                    retryAt = default;
+                    return true;
+
                 default:
                     // a trial is already in flight
-                    retryAt = now + _options.CircuitCooldown;
+                    retryAt = circuit.OpenUntil;
                     return false;
             }
         }
